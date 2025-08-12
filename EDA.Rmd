@@ -1,0 +1,226 @@
+---
+title: "EDA"
+author: "Kaylee Vo"
+date: "2024-10-23"
+output: html_document
+---
+
+```{r message=FALSE}
+library(dplyr)
+library(lubridate)
+library(quantmod) 
+library(tseries)
+library(forecast)
+library(readxl) 
+library(fpp2)
+library(vars)
+library(lmtest)
+library(prophet)
+library(scales)
+library(plm)
+```
+
+## Ad-Hoc Data
+
+```{r}
+users_df = read.csv("./data/google_interest/runescape_interest.csv")
+
+users_df$month <- as.Date(paste0(users_df$month, "-01"), format = "%Y-%m-%d")
+
+ggplot(users_df, aes(x = month, y = interest_index)) +
+  geom_line(color = "steelblue", linewidth = 1) + 
+  labs(
+    title = "Google Trends - Runescape Interest",
+    x = "Time (Months)",
+    y = "Interest Index"
+  ) +
+  scale_x_date(
+    breaks = seq(min(users_df$month), max(users_df$month), by = "24 months"),  
+    labels = scales::date_format("%Y") 
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1) 
+  ) 
+
+```
+
+## Dimension Checks
+
+```{r}
+price_df = read.csv("./data/runescape/Runescape_Item_Prices.csv")
+```
+
+```{r}
+dim(price_df)
+```
+
+```{r}
+length(unique(price_df$id))
+```
+
+## Missingness
+
+```{r}
+# Rename a column
+if ('X' %in% colnames(df)){
+  price_df <- price_df %>% rename(index = X)
+}
+
+missing_counts = (colSums(is.na(price_df))  / nrow(price_df))*100
+missing_counts = data.frame(column = names(missing_counts), missing_percentage = missing_counts)
+
+# Plot the count of items per year
+ggplot(missing_counts, aes(x = column, y = missing_percentage)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  labs(title = "Percentage of Missingness per Column", x = "Features", y = "Percent Missing") +
+  scale_y_continuous(labels = label_percent(scale = 1)) + # Add percentage sign to y-ticks
+  theme_minimal()
+```
+## Temporal EDA
+
+```{r}
+datetime <- ymd_hms(price_df$date)
+
+price_df$date <- datetime
+price_df$year <- year(datetime)
+price_df$month <- month(datetime)
+price_df$day <- day(datetime)
+```
+
+```{r}
+# Count the number of items per year
+count_by_year <- price_df %>%
+  group_by(year) %>%
+  summarise(count = n())
+
+ggplot(count_by_year, aes(x = year, y = count)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  labs(title = "Count of Items per Year", x = "Year", y = "Count of Items") +
+  theme_minimal()
+```
+We drop 2024, 2023 and 2008 because 1) the data set is too large and 2) it was giving weird anomalies.
+
+```{r}
+price_df <- price_df %>%
+  filter(year > 2008, year < 2023)
+```
+
+
+```{r}
+agg_data <- price_df %>%
+  group_by(year) %>%
+  summarise(
+    mean_price = mean(price, na.rm = TRUE)
+  )
+
+# Create the plot
+ggplot(agg_data, aes(x = year, y = mean_price)) +
+  geom_line(color = "steelblue", size = 1) +
+  labs(
+    title = "Mean Price Over Years",
+    x = "Year",
+    y = "Mean Price"
+  ) +
+  theme_minimal()
+
+```
+## Model Building
+
+```{r}
+vars_to_model = c(
+  29492, #bond
+  7936, #pure rune essence
+  563, #law rune
+  1458 #law talisman
+)
+```
+
+### Baseline 1 - Pooled OLS
+
+### Year-Month Fixed Effects Model
+
+```{r}
+re_data = price_df[price_df['id'] == 7936,]
+re_data = re_data[c("price", "date", "year", "month", "day")]
+colnames(re_data) = c("re_price", "date", "year", "month", "day")
+
+law_data = price_df[price_df['id'] == 563,]
+law_data = law_data[c("price", "date")]
+colnames(law_data) = c("law_price", "date")
+
+reg_df = merge(re_data, law_data, by = "date", all = FALSE)
+```
+
+```{r}
+year_fe_model = lm(
+  law_price ~ re_price + factor(year) + factor(month), data = reg_df)
+
+summary(year_fe_model)
+```
+
+```{r}
+rune_essence_series = price_df[price_df['id'] == 7936,]
+rune_essence_series$date <- as.POSIXct(rune_essence_series$date)
+rune_essence_series$date <- as.Date(rune_essence_series$date)
+```
+
+```{r}
+re_ts = ts(
+  rune_essence_series$price,
+  frequency = 365,
+  start = c(2009, 1, 1)
+)
+# colnames(re_ts) = "rune_essence_price"
+# re_ts = apply.monthly(re_ts, mean)
+```
+
+```{r}
+plot(re_ts, main = "Title")
+```
+
+```{r}
+re_arima <- auto.arima(re_ts) 
+```
+
+```{r}
+plot(forecast(re_arima))
+```
+
+```{r}
+playoffs = data_frame(
+  holiday = 'playoff',
+  ds = as.Date(c('2008-01-13', '2009-01-03', '2010-01-16',
+                 '2010-01-24', '2010-02-07', '2011-01-08',
+                 '2013-01-12', '2014-01-12', '2014-01-19',
+                 '2014-02-02', '2015-01-11', '2016-01-17',
+                 '2016-01-24', '2016-02-07')),
+  lower_window = 0,
+  upper_window = 1
+)
+```
+
+```{r}
+df = data.frame(
+  ds = as.Date(index(re_ts)),
+  y = re_ts$rune_essence_price
+)
+colnames(df) <- c("ds", "y")
+rownames(df) <- NULL
+```
+
+```{r}
+m = prophet(df, changepoint.prior.scale = 0.5)
+future = make_future_dataframe(m, periods = 365)
+tail(future)
+
+forecast = predict(m, future)
+tail(forecast[c('ds', 'yhat', 'yhat_lower', 'yhat_upper')])
+
+plot(m, forecast, type ='l')
+```
+
+```{r}
+prophet_plot_components(m, forecast)
+```
+
